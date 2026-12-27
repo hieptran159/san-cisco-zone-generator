@@ -34,6 +34,12 @@
         .btn-rm:hover{border-color:#ef4444;color:#ef4444}
         .btn-add{margin-top:4px;width:100%;background:none;border:1px dashed #374151;border-radius:6px;padding:6px;color:#4b5563;font-size:13px;cursor:pointer;transition:all .15s}
         .btn-add:hover{border-color:#3b82f6;color:#3b82f6}
+        .fabric-tabs{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+        .fabric-tabs button{background:#1e2330;border:1px solid #2d3448;border-radius:8px;padding:10px;color:#94a3b8;font-size:14px;font-weight:600;cursor:pointer;transition:all .15s}
+        .fabric-tabs button:hover{color:#e2e8f0;border-color:#64748b}
+        .fabric-tabs button[aria-selected="true"]{background:#1e3a5f;border-color:#3b82f6;color:#fff}
+        .fabric-tabs + .hint{margin-bottom:20px}
+        .port-row.sample input{color:#94a3b8;font-style:italic}
         .generate-row {margin-top:6px}
         .btn-gen{width:100%;background:#3b82f6;border:none;border-radius:8px;padding:11px;color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:background .15s}
         .btn-gen:hover{background:#2563eb}
@@ -59,6 +65,11 @@
 <body>
     <h1>SAN Zone Config Generator <span class="tag tag-vsan">Dell MDS 9132T</span></h1>
     <p class="subtitle">Tạo cấu hình device-alias, zone và zoneset cho Fibre Channel switch</p>
+    <div class="fabric-tabs" role="tablist" aria-label="Chọn fabric">
+      <button role="tab" id="tab-A" onclick="switchFabric('A')">Fabric A</button>
+      <button role="tab" id="tab-B" onclick="switchFabric('B')">Fabric B</button>
+    </div>
+    <p class="hint">Mỗi fabric là một SAN riêng: chọn fabric, nhập các port cắm vào fabric đó, tạo lệnh rồi dán vào switch của đúng fabric đó. Dòng chữ mờ là dữ liệu mẫu, tự xoá khi import.</p>
     <div class="grid">
         <div class="card" style="grid-column: span 2;">
             <h2><span class="dot dot-cfg"></span>Cấu hình chung</h2>
@@ -129,11 +140,11 @@
         </div>
     </div>
     <div class="generate-row">
-        <button class="btn-gen" onclick="generate()">⚡ Generate Config</button>
+        <button class="btn-gen" onclick="generate()">⚡ <span id="gen-label">Generate Config</span></button>
     </div>
     <div class="output-card" id="outputCard">
         <div class="output-header">
-            <h2>Output Config</h2>
+            <h2 id="out-title">Output Config</h2>
             <div>
                 <button class="btn-copy" id="btnCopy" onclick="copyConfig()">Copy</button>
                 <button class="btn-dl" onclick="downloadConfig()">⬇ Download .txt</button>
@@ -208,18 +219,41 @@
           return `Chưa tạo lệnh, có ${errors.length} lỗi cần sửa:\n` + errors.slice(0, 10).map(e => '• ' + e).join('\n') + (more > 0 ? `\n… và ${more} lỗi nữa` : '');
         }
 
-        const defaultStorage = [
-            ["xt380_01_ctrA_fc1_p2","50:06:01:65:4d:e0:4e:ab"],
-            ["xt380_01_ctrA_fc1_p4","50:06:01:67:4d:e0:4e:ab"],
-            ["xt380_01_ctrB_fc1_p2","50:06:01:6d:4d:e0:4e:ab"],
-            ["xt380_01_ctrB_fc1_p4","50:06:01:6f:4d:e0:4e:ab"],
-        ];
-        const defaultServer = [
-            ["r660_01_fc2","10:00:70:b7:e4:39:f8:16"],
-            ["r660_02_fc2","10:00:70:b7:e4:39:f8:4f"],
-            ["r660_03_fc2","10:00:70:b7:e4:3c:26:6d"],
-            ["r660_04_fc2","10:00:70:b7:e4:39:f8:19"],
-        ];
+        const LIST = { storage: 'storagePorts', server: 'serverPorts' };
+        const FIELDS = ['vsanId', 'zonesetName', 'enhanced', 'bulkStorageAlias', 'bulkStoragePwwn', 'bulkServerAlias', 'bulkServerPwwn'];
+        /* Dữ liệu mẫu (true = dòng mẫu): tự xoá khi import dữ liệu thật; dòng nào đã sửa tay thì giữ lại */
+        const FABRICS = {
+            A: {
+                fields: { vsanId: '1001', zonesetName: 'VKS_01' },
+                storage: [
+                    ["xt380_01_ctrA_fc1_p1","50:06:01:64:4d:e0:4e:ab",true],
+                    ["xt380_01_ctrA_fc1_p3","50:06:01:66:4d:e0:4e:ab",true],
+                    ["xt380_01_ctrB_fc1_p1","50:06:01:6c:4d:e0:4e:ab",true],
+                    ["xt380_01_ctrB_fc1_p3","50:06:01:6e:4d:e0:4e:ab",true],
+                ],
+                server: [
+                    ["r660_01_fc1","10:00:70:b7:e4:39:f8:15",true],
+                    ["r660_02_fc1","10:00:70:b7:e4:39:f8:4e",true],
+                    ["r660_03_fc1","10:00:70:b7:e4:3c:26:6c",true],
+                    ["r660_04_fc1","10:00:70:b7:e4:39:f8:18",true],
+                ],
+            },
+            B: {
+                fields: { vsanId: '1002', zonesetName: 'VKS_01' },
+                storage: [
+                    ["xt380_01_ctrA_fc1_p2","50:06:01:65:4d:e0:4e:ab",true],
+                    ["xt380_01_ctrA_fc1_p4","50:06:01:67:4d:e0:4e:ab",true],
+                    ["xt380_01_ctrB_fc1_p2","50:06:01:6d:4d:e0:4e:ab",true],
+                    ["xt380_01_ctrB_fc1_p4","50:06:01:6f:4d:e0:4e:ab",true],
+                ],
+                server: [
+                    ["r660_01_fc2","10:00:70:b7:e4:39:f8:16",true],
+                    ["r660_02_fc2","10:00:70:b7:e4:39:f8:4f",true],
+                    ["r660_03_fc2","10:00:70:b7:e4:3c:26:6d",true],
+                    ["r660_04_fc2","10:00:70:b7:e4:39:f8:19",true],
+                ],
+            },
+        };
 
         function makeRow(containerId, alias='', pwwn='') {
             const div = document.createElement('div');
@@ -252,6 +286,7 @@
                 return;
             }
 
+            clearSamples(type);
             pairs.forEach(([alias, pwwn]) => makeRow(containerId, alias, pwwn));
 
             // Xóa trắng ô nhập nhanh sau khi xử lý xong để chuẩn bị cho đợt tiếp theo
@@ -284,8 +319,9 @@
             const zonesetName = document.getElementById('zonesetName').value.trim() || 'VKS_01';
             const separator = document.getElementById('zoneSeparator').value || '-';
             const errors = [];
-            const storageRows = getRows('storagePorts', 'Storage');
-            const ports = checkPorts([...storageRows, ...getRows('serverPorts', 'Server')], errors);
+            const storageRows = getRows('storagePorts', 'Storage'), serverRows = getRows('serverPorts', 'Server');
+            const ports = checkPorts([...storageRows, ...serverRows], errors);
+            checkOtherFabric([...storageRows, ...serverRows], errors);
             const nSto = storageRows.filter(r => r.nameEl.value.trim() || r.wwpnEl.value.trim()).length;
             const storage = ports.slice(0, nSto), servers = ports.slice(nSto);
             if (!storage.length || !servers.length) { showErr('Cần ít nhất 1 storage port và 1 server port.'); return; }
@@ -299,6 +335,7 @@
             if (errors.length) { showErr(errorText(errors)); return; }
             const lines = [];
             // device-alias
+            lines.push(`! FABRIC ${fabric} - VSAN ${vsanId} - zoneset ${zonesetName}`);
             lines.push('configure terminal');
             lines.push('device-alias database');
             [...storage, ...servers].forEach(p => lines.push(`  device-alias name ${p.name} pwwn ${p.wwpn}`));
@@ -354,13 +391,71 @@
             const blob = new Blob([configText], {type:'text/plain'});
             const a = document.createElement('a');
             a.href = URL.createObjectURL(blob);
-            a.download = `san_config_${zs}_vsan${vsan}.txt`;
+            a.download = `san_config_fabric_${fabric}_${zs}_vsan${vsan}.txt`;
             a.click();
         }
 
-        // Init với data mẫu ban đầu
-        defaultStorage.forEach(([a,p]) => makeRow('storagePorts', a, p));
-        defaultServer.forEach(([a,p]) => makeRow('serverPorts', a, p));
+        function hideOutput() {
+            configText = '';
+            const out = document.getElementById('output');
+            out.className = '';
+            out.innerHTML = `<span class="empty">Nhấn "Generate Config" để tạo cấu hình Fabric ${fabric}...</span>`;
+            document.getElementById('out-title').textContent = `Output Config – Fabric ${fabric}`;
+        }
+
+        /* ── Fabric A / B: mỗi fabric có danh sách port và cấu hình riêng, thẻ nào đang mở thì tạo lệnh cho fabric đó ── */
+        let fabric = 'A';
+        const rowEls = type => [...document.querySelectorAll(`#${LIST[type]} .port-row`)];
+        const clearSamples = type => rowEls(type).filter(r => r.classList.contains('sample')).forEach(r => r.querySelector('button').click());
+
+        function saveFabric() {
+          const f = FABRICS[fabric];
+          FIELDS.forEach(id => { const e = document.getElementById(id); f.fields[id] = e.type === 'checkbox' ? e.checked : e.value; });
+          for (const type in LIST) {
+            f[type] = rowEls(type).map(r => [...[...r.querySelectorAll('input')].map(i => i.value.trim()), r.classList.contains('sample')])
+              .filter(([name, wwpn]) => name || wwpn);
+          }
+        }
+
+        function showFabric(k) {
+          fabric = k;
+          const f = FABRICS[k];
+          FIELDS.forEach(id => { const e = document.getElementById(id); if (e.type === 'checkbox') e.checked = !!f.fields[id]; else e.value = f.fields[id] ?? ''; });
+          for (const type in LIST) {
+            rowEls(type).forEach(r => r.querySelector('button').click());
+            f[type].forEach(([name, wwpn, sample]) => {
+              makeRow(LIST[type], name, wwpn);
+              if (!sample) return;
+              const row = rowEls(type).at(-1);
+              row.classList.add('sample');
+              row.addEventListener('input', () => row.classList.remove('sample'));
+            });
+          }
+          for (const x in FABRICS) document.getElementById(`tab-${x}`).setAttribute('aria-selected', x === k);
+          document.getElementById('gen-label').textContent = `Generate Config – Fabric ${k}`;
+          hideOutput();
+        }
+
+        function switchFabric(k) {
+          if (k === fabric) return;
+          saveFabric();
+          showFabric(k);
+        }
+
+        /* Một cổng FC chỉ cắm vào một fabric, nên pWWN có ở cả hai bên là nhập nhầm */
+        function checkOtherFabric(rows, errors) {
+          const o = fabric === 'A' ? 'B' : 'A';
+          const used = new Map([...FABRICS[o].storage, ...FABRICS[o].server].filter(r => !r[2]).map(([name, wwpn]) => [normWwpn(wwpn).toLowerCase(), name]));
+          used.delete('');
+          rows.forEach(({ label, wwpnEl }) => {
+            const wwpn = normWwpn(wwpnEl.value), id = wwpn.toLowerCase();
+            if (!used.has(id)) return;
+            wwpnEl.classList.add('err');
+            errors.push(`${label}: pWWN ${wwpn} đã nhập ở Fabric ${o} ("${used.get(id)}"), mỗi cổng FC chỉ cắm vào một fabric`);
+          });
+        }
+
+        showFabric('A');
     </script>
 </body>
 </html>
