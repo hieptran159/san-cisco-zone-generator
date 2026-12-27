@@ -20,6 +20,12 @@
         label{font-size:12px;color:#64748b;display:block;margin-bottom:4px;margin-top:10px}
         label:first-of-type{margin-top:0}
         input,select,textarea{width:100%;background:#0f1117;border:1px solid #2d3448;border-radius:6px;padding:7px 10px;color:#e2e8f0;font-size:13px;outline:none;transition:border .15s}
+        input.err{border-color:#ef4444}
+        .card .chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:#94a3b8;cursor:pointer}
+        .chk input{width:auto}
+        .hint{margin-top:10px;font-size:12px;line-height:1.6;color:#94a3b8}
+        .hint code{font-family:monospace;color:#e2e8f0}
+        pre.error{color:#f87171;white-space:pre-wrap;overflow-wrap:anywhere}
         input:focus,select:focus,textarea:focus{border-color:#3b82f6}
         textarea{font-family:monospace;resize:vertical;height:60px}
         .port-row{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;margin-bottom:8px}
@@ -59,7 +65,7 @@
             <div class="cfg-row">
                 <div>
                     <label>VSAN ID</label>
-                    <input id="vsanId" type="number" value="1002" min="1" max="4094">
+                    <input id="vsanId" type="number" value="1002" min="1" max="4093">
                 </div>
                 <div>
                     <label>Zoneset Name</label>
@@ -70,6 +76,8 @@
                     <input id="zoneSeparator" type="text" value="-" placeholder="-">
                 </div>
             </div>
+            <label class="chk"><input id="enhanced" type="checkbox"> VSAN dùng enhanced zoning (thêm lệnh zone commit)</label>
+            <p class="hint">Chạy <code>show zone status vsan …</code> trước: thấy <code>mode: enhanced</code> thì tick ô trên. ⚠ <code>zoneset activate</code> thay zoneset đang chạy trong VSAN; VSAN đã có zoneset thì nhập đúng tên zoneset đó.</p>
         </div>
 
         <div class="card">
@@ -134,6 +142,72 @@
         <pre id="output"><span class="empty">Nhấn "Generate Config" để tạo cấu hình...</span></pre>
     </div>
     <script>
+        /* Giữ dòng trống ở giữa để alias và pWWN không lệch dòng, chỉ bỏ dòng trống ở cuối */
+        function readLines(text) {
+          const a = text.split('\n').map(s => s.trim());
+          while (a.length && !a[a.length - 1]) a.pop();
+          return a;
+        }
+
+        /* Ghép 2 cột theo đúng số dòng. Trả về null nếu 2 cột lệch số dòng và người dùng chọn không import */
+        function pairLines(nameText, wwpnText) {
+          const names = readLines(nameText), wwpns = readLines(wwpnText);
+          if (names.length && wwpns.length && names.length !== wwpns.length &&
+              !confirm(`Cột alias có ${names.length} dòng nhưng cột pWWN có ${wwpns.length} dòng, có thể bị lệch dòng (gán nhầm pWWN).\n\nVẫn import?`)) return null;
+          return Array.from({ length: Math.max(names.length, wwpns.length) }, (_, i) => [names[i] || '', wwpns[i] || ''])
+            .filter(([n, w]) => n || w);
+        }
+
+        /* Nhận 16 số hex, có hoặc không có dấu ngăn; trả về dạng xx:xx:..., giữ nguyên chữ hoa/thường. Sai thì trả '' */
+        function normWwpn(s) {
+          const h = s.replace(/[:\-.\s]/g, '');
+          return /^[0-9a-f]{16}$/i.test(h) ? h.match(/../g).join(':') : '';
+        }
+
+        /* Theo tài liệu MDS 9000 NX-OS: device-alias tối đa 63 ký tự (từ 9.2(2)), zone và zoneset tối đa 64 ký tự */
+        const ALIAS_MAX = 63, ZONE_MAX = 64;
+        function nameError(name, max) {
+          if (!/^[A-Za-z0-9][A-Za-z0-9_$^-]*$/.test(name)) return `"${name}" không hợp lệ: chỉ dùng chữ không dấu, số và - _ $ ^, bắt đầu bằng chữ hoặc số`;
+          if (name.length > max) return `"${name}" dài ${name.length} ký tự, tối đa ${max}`;
+          return '';
+        }
+
+        /* rows: [{ label, nameEl, wwpnEl }]. Dòng trống hoàn toàn thì bỏ qua, dòng sai thì tô đỏ và báo lỗi */
+        function checkPorts(rows, errors) {
+          const seenName = new Map(), seenWwpn = new Map(), out = [];
+          for (const { label, nameEl, wwpnEl } of rows) {
+            const name = nameEl.value.trim(), raw = wwpnEl.value.trim();
+            if (!name && !raw) continue;
+            const bad = (el, msg) => { el.classList.add('err'); errors.push(`${label}: ${msg}`); };
+            const wwpn = normWwpn(raw), id = wwpn.toLowerCase();
+            if (!name) bad(nameEl, 'thiếu alias');
+            else if (nameError(name, ALIAS_MAX)) bad(nameEl, 'alias ' + nameError(name, ALIAS_MAX));
+            else if (seenName.has(name)) bad(nameEl, `alias "${name}" trùng với ${seenName.get(name)}`);
+            else seenName.set(name, label);
+            if (!raw) bad(wwpnEl, `thiếu pWWN${name ? ` của "${name}"` : ''}`);
+            else if (!wwpn) bad(wwpnEl, `pWWN "${raw}" sai, phải đủ 16 số hex (0-9, a-f)`);
+            else if (seenWwpn.has(id)) bad(wwpnEl, `pWWN ${wwpn} trùng với ${seenWwpn.get(id)}`);
+            else seenWwpn.set(id, label);
+            out.push({ name, wwpn });
+          }
+          return out;
+        }
+
+        function checkZones(zones, errors) {
+          const seen = new Set();
+          zones.forEach(z => {
+            const e = nameError(z, ZONE_MAX);
+            if (e) errors.push('Tên zone ' + e);
+            else if (seen.has(z)) errors.push(`Tên zone "${z}" bị trùng, hãy đổi alias hoặc ký tự nối`);
+            seen.add(z);
+          });
+        }
+
+        function errorText(errors) {
+          const more = errors.length - 10;
+          return `Chưa tạo lệnh, có ${errors.length} lỗi cần sửa:\n` + errors.slice(0, 10).map(e => '• ' + e).join('\n') + (more > 0 ? `\n… và ${more} lỗi nữa` : '');
+        }
+
         const defaultStorage = [
             ["xt380_01_ctrA_fc1_p2","50:06:01:65:4d:e0:4e:ab"],
             ["xt380_01_ctrA_fc1_p4","50:06:01:67:4d:e0:4e:ab"],
@@ -151,9 +225,12 @@
             const div = document.createElement('div');
             div.className = 'port-row';
             div.innerHTML = `
-                <input type="text" placeholder="alias_name" value="${alias}">
-                <input type="text" placeholder="xx:xx:xx:xx:xx:xx:xx:xx" value="${pwwn}">
+                <input type="text" placeholder="alias_name">
+                <input type="text" placeholder="xx:xx:xx:xx:xx:xx:xx:xx">
                 <button class="btn-rm" onclick="this.parentElement.remove()">×</button>`;
+            const [a, p] = div.querySelectorAll('input');
+            a.value = alias;
+            p.value = pwwn;
             document.getElementById(containerId).appendChild(div);
         }
 
@@ -164,89 +241,105 @@
         function processBulkImport(type) {
             const prefix = type === 'storage' ? 'Storage' : 'Server';
             const containerId = type === 'storage' ? 'storagePorts' : 'serverPorts';
-            
+
             const txtAlias = document.getElementById(`bulk${prefix}Alias`);
             const txtPwwn = document.getElementById(`bulk${prefix}Pwwn`);
-            
-            const aliases = txtAlias.value.split('\n').map(s => s.trim()).filter(s => s);
-            const pwwns = txtPwwn.value.split('\n').map(s => s.trim()).filter(s => s);
-            
-            if (aliases.length === 0 && pwwns.length === 0) {
+
+            const pairs = pairLines(txtAlias.value, txtPwwn.value);
+            if (!pairs) return;
+            if (!pairs.length) {
                 alert("Vui lòng điền dữ liệu trước khi Import!");
                 return;
             }
 
-            const maxLen = Math.max(aliases.length, pwwns.length);
-            
-            for(let i = 0; i < maxLen; i++) {
-                makeRow(containerId, aliases[i] || '', pwwns[i] || '');
-            }
-            
+            pairs.forEach(([alias, pwwn]) => makeRow(containerId, alias, pwwn));
+
             // Xóa trắng ô nhập nhanh sau khi xử lý xong để chuẩn bị cho đợt tiếp theo
             txtAlias.value = '';
             txtPwwn.value = '';
         }
 
-        function getPorts(containerId) {
-            const rows = document.getElementById(containerId).querySelectorAll('.port-row');
-            const result = [];
-            rows.forEach(r => {
-                const [a, p] = r.querySelectorAll('input');
-                if (a.value.trim() && p.value.trim()) result.push([a.value.trim(), p.value.trim()]);
+        function getRows(containerId, label) {
+            return [...document.getElementById(containerId).querySelectorAll('.port-row')].map((r, i) => {
+                const [nameEl, wwpnEl] = r.querySelectorAll('input');
+                return { label: `${label} dòng ${i + 1}`, nameEl, wwpnEl };
             });
-            return result;
+        }
+
+        /* Lệnh đang hiện; rỗng khi chưa tạo hoặc có lỗi, lúc đó không cho copy / tải về */
+        let configText = '';
+
+        function showErr(msg) {
+            configText = '';
+            const out = document.getElementById('output');
+            out.className = 'error';
+            out.textContent = '⚠  ' + msg;
+            out.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
 
         function generate() {
-            const vsanId = document.getElementById('vsanId').value || '1002';
+            document.querySelectorAll('input.err').forEach(i => i.classList.remove('err'));
+            const vsanId = Number(document.getElementById('vsanId').value);
+            const enhanced = document.getElementById('enhanced').checked;
             const zonesetName = document.getElementById('zonesetName').value.trim() || 'VKS_01';
             const separator = document.getElementById('zoneSeparator').value || '-';
-            const storage = getPorts('storagePorts');
-            const servers = getPorts('serverPorts');
-            if (!storage.length || !servers.length) {
-                document.getElementById('output').textContent = '⚠  Cần ít nhất 1 storage port và 1 server port.';
-                return;
+            const errors = [];
+            const storageRows = getRows('storagePorts', 'Storage');
+            const ports = checkPorts([...storageRows, ...getRows('serverPorts', 'Server')], errors);
+            const nSto = storageRows.filter(r => r.nameEl.value.trim() || r.wwpnEl.value.trim()).length;
+            const storage = ports.slice(0, nSto), servers = ports.slice(nSto);
+            if (!storage.length || !servers.length) { showErr('Cần ít nhất 1 storage port và 1 server port.'); return; }
+            if (!Number.isInteger(vsanId) || vsanId < 1 || vsanId > 4093 || vsanId === 4079) {
+                document.getElementById('vsanId').classList.add('err');
+                errors.push('VSAN ID phải từ 1 đến 4093 và khác 4079 (4079 và 4094 do hệ thống giữ riêng)');
             }
+            if (nameError(zonesetName, ZONE_MAX)) errors.push('Zoneset name ' + nameError(zonesetName, ZONE_MAX));
+            const zones = servers.flatMap(srv => storage.map(st => `${srv.name}${separator}${st.name}`));
+            if (!errors.length) checkZones(zones, errors);
+            if (errors.length) { showErr(errorText(errors)); return; }
             const lines = [];
             // device-alias
-            lines.push('(config) # device-alias database');
-            storage.forEach(([a,p]) => lines.push(`device-alias name ${a} pwwn ${p}`));
-            servers.forEach(([a,p]) => lines.push(`device-alias name ${a} pwwn ${p}`));
-            lines.push('(config-device-alias-db) # exit');
-            lines.push('(config) #  device-alias commit');
+            lines.push('configure terminal');
+            lines.push('device-alias database');
+            [...storage, ...servers].forEach(p => lines.push(`  device-alias name ${p.name} pwwn ${p.wwpn}`));
+            lines.push('exit');
+            lines.push('device-alias commit');
             lines.push('');
             // zones
-            const zones = [];
-            servers.forEach(([srv]) => {
-                storage.forEach(([st]) => {
-                    const zname = `${srv}${separator}${st}`;
-                    zones.push(zname);
-                    lines.push(`(config) #  zone name ${zname} vsan ${vsanId}`);
-                    lines.push(`member device-alias ${st}`);
-                    lines.push(`member device-alias ${srv}`);
+            servers.forEach(srv => {
+                storage.forEach(st => {
+                    lines.push(`zone name ${srv.name}${separator}${st.name} vsan ${vsanId}`);
+                    lines.push(`  member device-alias ${st.name}`);
+                    lines.push(`  member device-alias ${srv.name}`);
                     lines.push('exit');
                 });
                 lines.push('');
             });
             // zoneset
-            lines.push(`Switch (config)# zoneset name ${zonesetName} vsan ${vsanId}`);
-            zones.forEach(z => lines.push(`member ${z}`));
-            lines.push('exit');
-            lines.push(`Switch (config)# zoneset activate name ${zonesetName} vsan ${vsanId}`);
+            lines.push(`zoneset name ${zonesetName} vsan ${vsanId}`);
+            zones.forEach(z => lines.push(`  member ${z}`));
             lines.push('exit');
             lines.push('');
+            lines.push('! CHU Y: lenh nay thay zoneset dang chay trong VSAN');
+            lines.push(`zoneset activate name ${zonesetName} vsan ${vsanId}`);
+            // enhanced zoning: thay đổi nằm trong phiên chờ, phải commit mới áp dụng
+            if (enhanced) lines.push(`zone commit vsan ${vsanId}`);
+            lines.push('end');
+            lines.push('');
             // save config
-            lines.push('/* Lưu cấu hình vào NVRAM */');
-            lines.push('Switch # copy running-config startup-config');
-            
-            document.getElementById('output').textContent = lines.join('\n');
+            lines.push('! Luu cau hinh');
+            lines.push('copy running-config startup-config');
+
+            configText = lines.join('\n') + '\n';
+            document.getElementById('output').className = '';
+            document.getElementById('output').textContent = configText;
             document.getElementById('btnCopy').textContent = 'Copy';
             document.getElementById('btnCopy').className = 'btn-copy';
         }
 
         function copyConfig() {
-            const text = document.getElementById('output').textContent;
-            navigator.clipboard.writeText(text).then(() => {
+            if (!configText) return;
+            navigator.clipboard.writeText(configText).then(() => {
                 const btn = document.getElementById('btnCopy');
                 btn.textContent = '✓ Đã copy!';
                 btn.className = 'btn-copy copied';
@@ -255,10 +348,10 @@
         }
 
         function downloadConfig() {
-            const text = document.getElementById('output').textContent;
+            if (!configText) return;
             const vsan = document.getElementById('vsanId').value || '1002';
             const zs = document.getElementById('zonesetName').value.trim() || 'VKS_01';
-            const blob = new Blob([text], {type:'text/plain'});
+            const blob = new Blob([configText], {type:'text/plain'});
             const a = document.createElement('a');
             a.href = URL.createObjectURL(blob);
             a.download = `san_config_${zs}_vsan${vsan}.txt`;
